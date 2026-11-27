@@ -1,0 +1,6 @@
+{
+  "name": "MotoMesh",
+  "description": "Mobile-first peer-to-peer motorcycle rider intercom with WebRTC local hotspot optimization and Web Audio wind-noise filtering.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
