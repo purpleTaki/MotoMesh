@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   Check,
   Copy,
@@ -6,6 +6,7 @@ import {
   MicOff,
   Moon,
   PhoneOff,
+  PictureInPicture2,
   Radio,
   RefreshCw,
   Sun,
@@ -15,6 +16,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { MicMeterReading } from '../audio/windFilterPipeline';
+import { usePiPHud } from '../hooks/usePiPHud';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
 import { useWakeLock } from '../hooks/useWakeLock';
 import {
@@ -24,6 +26,7 @@ import {
   RiderInfo,
 } from '../types/intercom';
 import { HotspotGuideBanner } from './HotspotGuideBanner';
+import { RideMusicPlayer } from './RideMusicPlayer';
 import { RiderCard } from './RiderCard';
 import { WindNoiseControls } from './WindNoiseControls';
 
@@ -41,12 +44,16 @@ interface LobbyScreenProps {
   dspSettings: AudioDspSettings;
   isReconnecting: boolean;
   statusNote: string | null;
+  audioResyncNonce: number;
   onToggleMute: () => void;
   onToggleChimesMuted: () => void;
   onUpdateDsp: (next: Partial<AudioDspSettings>) => void;
   onResyncAudio: () => void;
   onRetryMic: () => void;
   onLeaveRide: () => void;
+  onAttachMusicElement: (el: HTMLAudioElement) => void;
+  onSetMusicVolume: (volume: number) => void;
+  onSetShareMusicWithLobby: (share: boolean) => void;
 }
 
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
@@ -63,14 +70,29 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   dspSettings,
   isReconnecting,
   statusNote,
+  audioResyncNonce,
   onToggleMute,
   onToggleChimesMuted,
   onUpdateDsp,
   onResyncAudio,
   onRetryMic,
   onLeaveRide,
+  onAttachMusicElement,
+  onSetMusicVolume,
+  onSetShareMusicWithLobby,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [trackName, setTrackName] = useState<string | null>(null);
+  const [isMusicPlaying, setIsMusicPlaying] = useState(false);
+
+  const handleTrackStateChange = useCallback(
+    (name: string | null, playing: boolean) => {
+      setTrackName(name);
+      setIsMusicPlaying(playing);
+    },
+    []
+  );
+
   const isOnline = useOnlineStatus();
   const {
     supported: wakeLockSupported,
@@ -84,6 +106,18 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const hasLocalLanPeer = Object.entries(telemetry).some(
     ([pid, t]) => pid !== myPeerId && t.routeType === 'local-lan'
   );
+
+  const { canvasRef, videoRef, isPipActive, pipError, togglePiP } = usePiPHud({
+    roomCode,
+    myPeerId,
+    riders,
+    telemetry,
+    isMuted,
+    hasLocalLanPeer,
+    trackName,
+    isMusicPlaying,
+    isMusicDucked: micMeter.musicDucked,
+  });
 
   const handleCopyCode = async () => {
     try {
@@ -105,9 +139,26 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
 
   return (
     <div className="min-h-dvh flex flex-col bg-[#050608] text-zinc-100 pb-24">
+      {/* Offscreen PiP HUD canvas & video stream elements */}
+      <canvas
+        ref={canvasRef}
+        width={480}
+        height={270}
+        aria-hidden="true"
+        className="fixed -left-[9999px] top-0 pointer-events-none opacity-0"
+      />
+      <video
+        ref={videoRef}
+        muted
+        playsInline
+        autoPlay
+        aria-hidden="true"
+        className="fixed -left-[9999px] top-0 w-px h-px pointer-events-none opacity-0"
+      />
+
       {/* Compact Non-Sticky Top Bar */}
       <header className="w-full border-b border-white/10">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-2.5">
           <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
             <Radio className="w-5 h-5 text-amber-500" aria-hidden="true" />
             <span className="font-display text-2xl font-bold tracking-tight text-white">
@@ -115,21 +166,40 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-3 text-xs sm:text-sm text-zinc-400 whitespace-nowrap shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 text-xs sm:text-sm text-zinc-400 whitespace-nowrap shrink-0">
             {!isOnline && (
               <span className="inline-flex items-center gap-1 text-amber-400 font-medium">
                 <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span>Offline</span>
               </span>
             )}
-            <span className="font-mono tabular-nums text-zinc-200">
-              {riders.length}/4 Riders
+            <span className="font-mono tabular-nums text-zinc-200 hidden sm:inline">
+              {riders.length}/4 Riders · {isHost ? 'Host' : 'Joined'}
             </span>
-            <span aria-hidden="true">·</span>
-            <span>{isHost ? 'Host' : 'Joined'}</span>
+            <button
+              type="button"
+              onClick={togglePiP}
+              aria-pressed={isPipActive}
+              className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                isPipActive
+                  ? 'bg-amber-500 text-zinc-950 border-amber-400'
+                  : 'bg-[#151A22] hover:bg-[#1D2430] text-zinc-100 border-white/15'
+              }`}
+            >
+              <PictureInPicture2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{isPipActive ? 'Close HUD' : 'Mini HUD (PiP)'}</span>
+            </button>
           </div>
         </div>
       </header>
+
+      {pipError && (
+        <div className="max-w-6xl mx-auto w-full px-4 sm:px-6 pt-3">
+          <div className="rounded-xl border border-amber-500/35 bg-amber-950/25 px-4 py-2 text-xs text-amber-200">
+            {pipError}
+          </div>
+        </div>
+      )}
 
       {/* Main Responsive Workspace */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 sm:py-7 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -275,6 +345,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                   isSelf={rider.peerId === myPeerId}
                   telemetry={telemetry[rider.peerId]}
                   remoteStream={remoteStreams[rider.peerId]}
+                  audioResyncNonce={audioResyncNonce}
                 />
               ))}
 
@@ -298,13 +369,21 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
           </section>
         </div>
 
-        {/* Right Column: Offline Hotspot Guide & Wind-Noise DSP Console */}
+        {/* Right Column: Hotspot Guide, Ride Music Player & Wind-Noise DSP Console */}
         <div className="lg:col-span-5 space-y-5">
           <HotspotGuideBanner
             isHost={isHost}
             hasLocalLanPeer={hasLocalLanPeer}
             isReconnecting={isReconnecting}
             onResyncAudio={onResyncAudio}
+          />
+
+          <RideMusicPlayer
+            isDucked={micMeter.musicDucked}
+            onAttachMusicElement={onAttachMusicElement}
+            onSetMusicVolume={onSetMusicVolume}
+            onSetShareWithLobby={onSetShareMusicWithLobby}
+            onTrackStateChange={handleTrackStateChange}
           />
 
           <WindNoiseControls

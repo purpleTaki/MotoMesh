@@ -30,6 +30,24 @@ export type MicStatus = 'pending' | 'ready' | 'denied' | 'unavailable';
 
 export type LobbyScreenMode = 'home' | 'join' | 'lobby';
 
+export interface MusicTrack {
+  id: string;
+  name: string;
+  url: string;
+  duration: number;
+}
+
+export interface MusicPlayerState {
+  tracks: MusicTrack[];
+  currentIndex: number;
+  isPlaying: boolean;
+  currentTime: number;
+  duration: number;
+  volume: number;
+  shareWithLobby: boolean;
+  isDucked: boolean;
+}
+
 export type DataMessage =
   | { type: 'roster'; riders: RiderInfo[] }
   | { type: 'rider-hello'; name: string; isMuted: boolean }

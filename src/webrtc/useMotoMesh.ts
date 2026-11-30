@@ -63,6 +63,7 @@ export interface UseMotoMeshReturn {
   connectionState: 'idle' | 'initializing' | 'connected' | 'reconnecting' | 'error';
   errorMessage: string | null;
   statusNote: string | null;
+  audioResyncNonce: number;
   createLobby: (riderName: string) => Promise<void>;
   joinLobby: (rawCode: string, riderName: string) => Promise<void>;
   leaveRide: () => void;
@@ -72,6 +73,9 @@ export interface UseMotoMeshReturn {
   resyncLocalAudio: () => Promise<void>;
   retryMicrophone: () => Promise<void>;
   clearError: () => void;
+  attachMusicElement: (el: HTMLAudioElement) => void;
+  setMusicVolume: (volume: number) => void;
+  setShareMusicWithLobby: (share: boolean) => void;
 }
 
 export function useMotoMesh(): UseMotoMeshReturn {
@@ -94,6 +98,7 @@ export function useMotoMesh(): UseMotoMeshReturn {
     rawLevel: 0,
     gateOpen: false,
     outputLevel: 0,
+    musicDucked: false,
   });
   const [dspSettings, setDspSettings] = useState<AudioDspSettings>({
     highPassHz: 135,
@@ -105,6 +110,7 @@ export function useMotoMesh(): UseMotoMeshReturn {
   >('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [audioResyncNonce, setAudioResyncNonce] = useState(0);
 
   const peerRef = useRef<Peer | null>(null);
   const pipelineRef = useRef<WindFilterPipeline | null>(null);
@@ -123,6 +129,7 @@ export function useMotoMesh(): UseMotoMeshReturn {
     rawLevel: 0,
     gateOpen: false,
     outputLevel: 0,
+    musicDucked: false,
   });
   const routeCacheRef = useRef<
     Map<string, { routeType: PeerRouteType; iceState: RTCIceConnectionState | 'new' }>
@@ -251,6 +258,55 @@ export function useMotoMesh(): UseMotoMeshReturn {
     setStatusNote(null);
   }, [cleanupPeerConnectionMaps, updateRidersState]);
 
+  const bindRemoteStreamForPeer = useCallback(
+    (remotePeerId: string, stream: MediaStream) => {
+      setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: stream }));
+
+      const oldAnalyser = remoteAnalysersRef.current.get(remotePeerId);
+      oldAnalyser?.cleanup();
+
+      if (pipelineRef.current) {
+        const analyser = pipelineRef.current.createRemoteAnalyser(stream);
+        remoteAnalysersRef.current.set(remotePeerId, analyser);
+      }
+    },
+    []
+  );
+
+  const refreshRemoteAudioFromReceivers = useCallback(
+    (targetPeerId?: string) => {
+      const entries = targetPeerId
+        ? ([
+            [targetPeerId, mediaConnsRef.current.get(targetPeerId)],
+          ] as Array<[string, MediaConnection | undefined]>)
+        : Array.from(mediaConnsRef.current.entries());
+
+      for (const [remotePeerId, call] of entries) {
+        if (!call) continue;
+        const pc = call.peerConnection;
+        const receiverTracks =
+          pc
+            ?.getReceivers()
+            .map((r) => r.track)
+            .filter((t): t is MediaStreamTrack => Boolean(t && t.kind === 'audio')) ?? [];
+
+        if (receiverTracks.length > 0) {
+          const freshStream = new MediaStream(receiverTracks);
+          bindRemoteStreamForPeer(remotePeerId, freshStream);
+        } else if (call.remoteStream) {
+          bindRemoteStreamForPeer(remotePeerId, call.remoteStream);
+        }
+      }
+
+      setAudioResyncNonce((n) => n + 1);
+    },
+    [bindRemoteStreamForPeer]
+  );
+
+  const attachMediaConnectionHandlersRef = useRef<
+    ((call: MediaConnection) => void) | null
+  >(null);
+
   const performIceRestartForPeer = useCallback(async (remotePeerId: string) => {
     const mediaConn = mediaConnsRef.current.get(remotePeerId);
     const dataConn = dataConnsRef.current.get(remotePeerId);
@@ -258,6 +314,39 @@ export function useMotoMesh(): UseMotoMeshReturn {
     const myId = myPeerIdRef.current;
 
     if (!pc || !myId) return;
+
+    const isStalled =
+      pc.iceConnectionState === 'failed' ||
+      pc.iceConnectionState === 'closed' ||
+      pc.connectionState === 'failed' ||
+      pc.connectionState === 'closed' ||
+      pc.signalingState === 'closed';
+
+    if (
+      isStalled &&
+      peerRef.current &&
+      !peerRef.current.disconnected &&
+      !peerRef.current.destroyed &&
+      processedStreamRef.current
+    ) {
+      try {
+        mediaConn?.close();
+      } catch {
+        // ignore
+      }
+      try {
+        const freshCall = peerRef.current.call(
+          remotePeerId,
+          processedStreamRef.current
+        );
+        if (freshCall) {
+          attachMediaConnectionHandlersRef.current?.(freshCall);
+        }
+      } catch {
+        // Ignore if signaling unreachable
+      }
+      return;
+    }
 
     try {
       if (typeof pc.restartIce === 'function') {
@@ -280,8 +369,8 @@ export function useMotoMesh(): UseMotoMeshReturn {
       if (
         peerRef.current &&
         !peerRef.current.disconnected &&
-        processedStreamRef.current &&
-        (!mediaConn || mediaConn.peerConnection?.iceConnectionState === 'failed')
+        !peerRef.current.destroyed &&
+        processedStreamRef.current
       ) {
         try {
           const freshCall = peerRef.current.call(
@@ -289,7 +378,7 @@ export function useMotoMesh(): UseMotoMeshReturn {
             processedStreamRef.current
           );
           if (freshCall) {
-            mediaConnsRef.current.set(remotePeerId, freshCall);
+            attachMediaConnectionHandlersRef.current?.(freshCall);
           }
         } catch {
           // Ignore if signaling unreachable offline
@@ -312,15 +401,8 @@ export function useMotoMesh(): UseMotoMeshReturn {
       mediaConnsRef.current.set(remotePeerId, call);
 
       call.on('stream', (stream: MediaStream) => {
-        setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: stream }));
-
-        const oldAnalyser = remoteAnalysersRef.current.get(remotePeerId);
-        oldAnalyser?.cleanup();
-
-        if (pipelineRef.current) {
-          const analyser = pipelineRef.current.createRemoteAnalyser(stream);
-          remoteAnalysersRef.current.set(remotePeerId, analyser);
-        }
+        bindRemoteStreamForPeer(remotePeerId, stream);
+        setAudioResyncNonce((n) => n + 1);
       });
 
       call.on('close', () => {
@@ -338,6 +420,14 @@ export function useMotoMesh(): UseMotoMeshReturn {
 
       const pc = call.peerConnection;
       if (pc) {
+        pc.ontrack = (event) => {
+          if (event.track && event.track.kind === 'audio') {
+            const stream = event.streams?.[0] ?? new MediaStream([event.track]);
+            bindRemoteStreamForPeer(remotePeerId, stream);
+            setAudioResyncNonce((n) => n + 1);
+          }
+        };
+
         pc.onicecandidate = (event) => {
           if (event.candidate) {
             const dataConn = dataConnsRef.current.get(remotePeerId);
@@ -390,12 +480,16 @@ export function useMotoMesh(): UseMotoMeshReturn {
               window.clearTimeout(existingTimer);
               iceRestartTimersRef.current.delete(remotePeerId);
             }
+            // Re-attach inbound audio tracks and resume playback after ICE recovery
+            refreshRemoteAudioFromReceivers(remotePeerId);
           }
         };
       }
     },
-    [performIceRestartForPeer]
+    [bindRemoteStreamForPeer, performIceRestartForPeer, refreshRemoteAudioFromReceivers]
   );
+
+  attachMediaConnectionHandlersRef.current = attachMediaConnectionHandlers;
 
   const ensureMeshCallsForRoster = useCallback(
     (roster: RiderInfo[]) => {
@@ -867,11 +961,52 @@ export function useMotoMesh(): UseMotoMeshReturn {
         }
       }
 
+      // Recreate any missing or stalled MediaConnections (for both Host and Riders)
+      const peer = peerRef.current;
+      const myId = myPeerIdRef.current;
+      const stream = processedStreamRef.current;
+
+      if (peer && myId && stream) {
+        for (const rider of ridersRef.current) {
+          if (rider.peerId === myId) continue;
+          const existing = mediaConnsRef.current.get(rider.peerId);
+          const pc = existing?.peerConnection;
+          const stalled =
+            !existing ||
+            !existing.open ||
+            !pc ||
+            pc.iceConnectionState === 'failed' ||
+            pc.iceConnectionState === 'closed' ||
+            pc.connectionState === 'failed' ||
+            pc.connectionState === 'closed' ||
+            pc.signalingState === 'closed';
+
+          if (stalled && !peer.disconnected && !peer.destroyed) {
+            try {
+              existing?.close();
+            } catch {
+              // ignore
+            }
+            try {
+              const freshCall = peer.call(rider.peerId, stream);
+              if (freshCall) {
+                attachMediaConnectionHandlers(freshCall);
+              }
+            } catch {
+              // ignore when offline
+            }
+          }
+        }
+      }
+
       const peerIds = Array.from(mediaConnsRef.current.keys());
       await Promise.all(peerIds.map((pid) => performIceRestartForPeer(pid)));
 
       // If any roster peer lost its MediaConnection while signaling is up, re-call
       ensureMeshCallsForRoster(ridersRef.current);
+
+      // Explicitly re-attach remote MediaStream tracks to <audio> elements and call .play()
+      refreshRemoteAudioFromReceivers();
 
       pipelineRef.current?.playCue('resync');
       setStatusNote('Local audio sync dispatched.');
@@ -880,7 +1015,24 @@ export function useMotoMesh(): UseMotoMeshReturn {
         setConnectionState((prev) => (prev === 'reconnecting' ? 'connected' : prev));
       }, 900);
     }
-  }, [ensureMeshCallsForRoster, performIceRestartForPeer]);
+  }, [
+    attachMediaConnectionHandlers,
+    ensureMeshCallsForRoster,
+    performIceRestartForPeer,
+    refreshRemoteAudioFromReceivers,
+  ]);
+
+  const attachMusicElement = useCallback((el: HTMLAudioElement) => {
+    pipelineRef.current?.attachMusicElement(el);
+  }, []);
+
+  const setMusicVolume = useCallback((volume: number) => {
+    pipelineRef.current?.setMusicVolume(volume);
+  }, []);
+
+  const setShareMusicWithLobby = useCallback((share: boolean) => {
+    pipelineRef.current?.setShareMusicWithLobby(share);
+  }, []);
 
   const retryMicrophone = useCallback(async () => {
     const stream = await initializeAudioPipeline();
@@ -1010,6 +1162,36 @@ export function useMotoMesh(): UseMotoMeshReturn {
     };
   }, [connectionState]);
 
+  // Auto-recover bidirectional audio when mobile data toggles / network interface changes
+  useEffect(() => {
+    if (connectionState === 'idle') return;
+
+    let debounceTimer: number | null = null;
+    const handleNetworkChange = () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        resyncLocalAudio();
+      }, 1000);
+    };
+
+    window.addEventListener('online', handleNetworkChange);
+    window.addEventListener('offline', handleNetworkChange);
+
+    const navConn = (
+      navigator as unknown as {
+        connection?: EventTarget;
+      }
+    ).connection;
+    navConn?.addEventListener('change', handleNetworkChange);
+
+    return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      window.removeEventListener('online', handleNetworkChange);
+      window.removeEventListener('offline', handleNetworkChange);
+      navConn?.removeEventListener('change', handleNetworkChange);
+    };
+  }, [connectionState, resyncLocalAudio]);
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
@@ -1032,6 +1214,7 @@ export function useMotoMesh(): UseMotoMeshReturn {
     connectionState,
     errorMessage,
     statusNote,
+    audioResyncNonce,
     createLobby,
     joinLobby,
     leaveRide,
@@ -1041,5 +1224,8 @@ export function useMotoMesh(): UseMotoMeshReturn {
     resyncLocalAudio,
     retryMicrophone,
     clearError,
+    attachMusicElement,
+    setMusicVolume,
+    setShareMusicWithLobby,
   };
 }

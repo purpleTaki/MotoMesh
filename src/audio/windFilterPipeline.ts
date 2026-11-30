@@ -4,6 +4,7 @@ export interface MicMeterReading {
   rawLevel: number;
   gateOpen: boolean;
   outputLevel: number;
+  musicDucked: boolean;
 }
 
 export type RideCueType = 'joined' | 'left' | 'resync';
@@ -17,6 +18,19 @@ export class WindFilterPipeline {
   private analyserNode: AnalyserNode | null = null;
   private gateGainNode: GainNode | null = null;
   private destinationNode: MediaStreamAudioDestinationNode | null = null;
+
+  // Music routing & auto-ducking nodes
+  private musicElement: HTMLAudioElement | null = null;
+  private musicSourceNode: MediaElementAudioSourceNode | null = null;
+  private musicVolumeGain: GainNode | null = null;
+  private musicDuckGain: GainNode | null = null;
+  private musicShareGain: GainNode | null = null;
+  private musicVolume = 0.65;
+  private shareMusicWithLobby = false;
+  private musicDucked = false;
+  private lastVoiceActivityAt = 0;
+
+  private remoteAnalysers = new Set<() => number>();
 
   private keepAliveOsc: OscillatorNode | null = null;
   private keepAliveGain: GainNode | null = null;
@@ -79,11 +93,13 @@ export class WindFilterPipeline {
     // Keep mobile AudioContext alive while backgrounded or screen-dimmed
     this.startKeepAliveOscillator();
     this.attachVisibilityResume();
+    this.setupMusicNodes();
 
     let micStatus: MicStatus = 'ready';
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       micStatus = 'unavailable';
+      this.startMeterLoop();
       return { stream: this.destinationNode.stream, micStatus };
     }
 
@@ -103,6 +119,7 @@ export class WindFilterPipeline {
         name === 'NotAllowedError' || name === 'PermissionDeniedError'
           ? 'denied'
           : 'unavailable';
+      this.startMeterLoop();
       return { stream: this.destinationNode.stream, micStatus };
     }
 
@@ -110,6 +127,93 @@ export class WindFilterPipeline {
     this.startMeterLoop();
 
     return { stream: this.destinationNode.stream, micStatus };
+  }
+
+  private setupMusicNodes(): void {
+    if (!this.ctx || !this.destinationNode) return;
+    if (!this.musicVolumeGain) {
+      this.musicVolumeGain = this.ctx.createGain();
+      this.musicVolumeGain.gain.value = this.musicVolume;
+    }
+    if (!this.musicDuckGain) {
+      this.musicDuckGain = this.ctx.createGain();
+      this.musicDuckGain.gain.value = 1.0;
+    }
+    if (!this.musicShareGain) {
+      this.musicShareGain = this.ctx.createGain();
+      this.musicShareGain.gain.value = this.shareMusicWithLobby ? 1.0 : 0.0;
+    }
+
+    try {
+      this.musicVolumeGain.disconnect();
+      this.musicDuckGain.disconnect();
+      this.musicShareGain.disconnect();
+    } catch {
+      // ignore
+    }
+
+    this.musicVolumeGain.connect(this.musicDuckGain);
+    // Rider always hears music locally
+    this.musicDuckGain.connect(this.ctx.destination);
+    // Mix ducked music into outgoing PeerJS stream when enabled
+    this.musicDuckGain.connect(this.musicShareGain);
+    this.musicShareGain.connect(this.destinationNode);
+
+    if (this.musicSourceNode) {
+      try {
+        this.musicSourceNode.disconnect();
+        this.musicSourceNode.connect(this.musicVolumeGain);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public attachMusicElement(el: HTMLAudioElement): void {
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+    }
+    if (!this.destinationNode) {
+      this.destinationNode = this.ctx.createMediaStreamDestination();
+    }
+    this.setupMusicNodes();
+
+    if (this.musicElement === el && this.musicSourceNode) {
+      return;
+    }
+
+    // createMediaElementSource can only be called once per HTMLAudioElement
+    this.musicElement = el;
+    try {
+      this.musicSourceNode = this.ctx.createMediaElementSource(el);
+      if (this.musicVolumeGain) {
+        this.musicSourceNode.connect(this.musicVolumeGain);
+      }
+    } catch {
+      // Element already wired to an AudioContext
+    }
+  }
+
+  public setMusicVolume(volume: number): void {
+    const clamped = Math.max(0, Math.min(1, volume));
+    this.musicVolume = clamped;
+    if (this.ctx && this.musicVolumeGain) {
+      this.musicVolumeGain.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.02);
+    }
+  }
+
+  public setShareMusicWithLobby(share: boolean): void {
+    this.shareMusicWithLobby = share;
+    if (this.ctx && this.musicShareGain) {
+      this.musicShareGain.gain.setTargetAtTime(
+        share ? 1.0 : 0.0,
+        this.ctx.currentTime,
+        0.03
+      );
+    }
   }
 
   private buildGraph(): void {
@@ -173,43 +277,68 @@ export class WindFilterPipeline {
     }
 
     const HOLD_MS = 320;
+    const DUCK_RESTORE_DELAY_MS = 1200;
 
     this.meterTimer = window.setInterval(() => {
-      if (!this.analyserNode || !this.timeDomainBuffer || !this.ctx || !this.gateGainNode) {
-        return;
-      }
-
-      this.analyserNode.getByteTimeDomainData(this.timeDomainBuffer);
-
-      let sumSquares = 0;
-      for (let i = 0; i < this.timeDomainBuffer.length; i++) {
-        const normalized = (this.timeDomainBuffer[i] - 128) / 128;
-        sumSquares += normalized * normalized;
-      }
-      const rms = Math.sqrt(sumSquares / this.timeDomainBuffer.length);
-      // Scale RMS into an intuitive 0-100 gauge range
-      const rawLevel = Math.min(100, Math.round(rms * 340));
+      if (!this.ctx) return;
 
       const nowMs = performance.now();
       const nowAudio = this.ctx.currentTime;
+      let rawLevel = 0;
 
-      if (this.muted) {
-        this.gateOpen = false;
-        this.gateGainNode.gain.setTargetAtTime(0, nowAudio, 0.01);
-      } else {
-        if (rawLevel >= this.settings.gateThreshold) {
-          this.lastAboveThresholdAt = nowMs;
-          if (!this.gateOpen) {
-            this.gateOpen = true;
-          }
-          this.gateGainNode.gain.setTargetAtTime(1, nowAudio, 0.015);
-        } else if (nowMs - this.lastAboveThresholdAt <= HOLD_MS) {
-          this.gateOpen = true;
-          this.gateGainNode.gain.setTargetAtTime(1, nowAudio, 0.015);
-        } else {
-          this.gateOpen = false;
-          this.gateGainNode.gain.setTargetAtTime(0, nowAudio, 0.08);
+      if (this.analyserNode && this.timeDomainBuffer && this.gateGainNode) {
+        this.analyserNode.getByteTimeDomainData(this.timeDomainBuffer);
+
+        let sumSquares = 0;
+        for (let i = 0; i < this.timeDomainBuffer.length; i++) {
+          const normalized = (this.timeDomainBuffer[i] - 128) / 128;
+          sumSquares += normalized * normalized;
         }
+        const rms = Math.sqrt(sumSquares / this.timeDomainBuffer.length);
+        // Scale RMS into an intuitive 0-100 gauge range
+        rawLevel = Math.min(100, Math.round(rms * 340));
+
+        if (this.muted) {
+          this.gateOpen = false;
+          this.gateGainNode.gain.setTargetAtTime(0, nowAudio, 0.01);
+        } else {
+          if (rawLevel >= this.settings.gateThreshold) {
+            this.lastAboveThresholdAt = nowMs;
+            if (!this.gateOpen) {
+              this.gateOpen = true;
+            }
+            this.gateGainNode.gain.setTargetAtTime(1, nowAudio, 0.015);
+          } else if (nowMs - this.lastAboveThresholdAt <= HOLD_MS) {
+            this.gateOpen = true;
+            this.gateGainNode.gain.setTargetAtTime(1, nowAudio, 0.015);
+          } else {
+            this.gateOpen = false;
+            this.gateGainNode.gain.setTargetAtTime(0, nowAudio, 0.08);
+          }
+        }
+      }
+
+      // Check local voice gate OR any incoming remote peer voice activity for auto-ducking
+      const localVoiceActive = !this.muted && this.gateOpen && rawLevel >= this.settings.gateThreshold;
+      let remoteVoiceActive = false;
+      this.remoteAnalysers.forEach((getLevel) => {
+        if (getLevel() > 8) {
+          remoteVoiceActive = true;
+        }
+      });
+
+      if (localVoiceActive || remoteVoiceActive) {
+        this.lastVoiceActivityAt = nowMs;
+        if (!this.musicDucked) {
+          this.musicDucked = true;
+          this.musicDuckGain?.gain.setTargetAtTime(0.25, nowAudio, 0.06);
+        }
+      } else if (
+        this.musicDucked &&
+        nowMs - this.lastVoiceActivityAt >= DUCK_RESTORE_DELAY_MS
+      ) {
+        this.musicDucked = false;
+        this.musicDuckGain?.gain.setTargetAtTime(1.0, nowAudio, 0.22);
       }
 
       const outputLevel = this.muted || !this.gateOpen ? 0 : rawLevel;
@@ -217,6 +346,7 @@ export class WindFilterPipeline {
         rawLevel,
         gateOpen: this.gateOpen,
         outputLevel,
+        musicDucked: this.musicDucked,
       });
     }, 50);
   }
@@ -394,19 +524,23 @@ export class WindFilterPipeline {
     remoteSource.connect(analyser);
 
     const buf = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+    const getLevel = () => {
+      analyser.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const n = (buf[i] - 128) / 128;
+        sum += n * n;
+      }
+      const rms = Math.sqrt(sum / buf.length);
+      return Math.min(100, Math.round(rms * 360));
+    };
+
+    this.remoteAnalysers.add(getLevel);
 
     return {
-      getLevel: () => {
-        analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const n = (buf[i] - 128) / 128;
-          sum += n * n;
-        }
-        const rms = Math.sqrt(sum / buf.length);
-        return Math.min(100, Math.round(rms * 360));
-      },
+      getLevel,
       cleanup: () => {
+        this.remoteAnalysers.delete(getLevel);
         try {
           remoteSource.disconnect();
           analyser.disconnect();
@@ -422,9 +556,23 @@ export class WindFilterPipeline {
       window.clearInterval(this.meterTimer);
       this.meterTimer = null;
     }
+    this.remoteAnalysers.clear();
     this.detachVisibilityResume();
     this.stopKeepAliveOscillator();
     this.teardownGraphNodes();
+    try {
+      this.musicSourceNode?.disconnect();
+      this.musicVolumeGain?.disconnect();
+      this.musicDuckGain?.disconnect();
+      this.musicShareGain?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.musicSourceNode = null;
+    this.musicVolumeGain = null;
+    this.musicDuckGain = null;
+    this.musicShareGain = null;
+    this.musicElement = null;
     if (this.rawStream) {
       this.rawStream.getTracks().forEach((t) => t.stop());
       this.rawStream = null;

@@ -7,6 +7,7 @@ interface RiderCardProps {
   isSelf: boolean;
   telemetry?: PeerTelemetry;
   remoteStream?: MediaStream;
+  audioResyncNonce?: number;
 }
 
 function getInitials(name: string): string {
@@ -21,6 +22,7 @@ export const RiderCard: React.FC<RiderCardProps> = ({
   isSelf,
   telemetry,
   remoteStream,
+  audioResyncNonce = 0,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -28,13 +30,27 @@ export const RiderCard: React.FC<RiderCardProps> = ({
     const el = audioRef.current;
     if (!el || !remoteStream || isSelf) return;
 
-    if (el.srcObject !== remoteStream) {
-      el.srcObject = remoteStream;
-    }
-    el.play().catch(() => {
-      // Mobile browsers may require an explicit tap (handled by Re-sync Local Audio or Mute toggle)
-    });
-  }, [remoteStream, isSelf]);
+    const attachAndPlay = () => {
+      if (audioResyncNonce > 0) {
+        // Force browser media sink rebind after hotspot/mobile data interface changes
+        el.srcObject = null;
+      }
+      if (el.srcObject !== remoteStream) {
+        el.srcObject = remoteStream;
+      }
+      el.play().catch(() => {
+        // Mobile browsers may require an explicit tap (handled by Re-sync Local Audio or Mute toggle)
+      });
+    };
+
+    attachAndPlay();
+
+    const handleAddTrack = () => attachAndPlay();
+    remoteStream.addEventListener('addtrack', handleAddTrack);
+    return () => {
+      remoteStream.removeEventListener('addtrack', handleAddTrack);
+    };
+  }, [remoteStream, isSelf, audioResyncNonce]);
 
   const level = telemetry?.level ?? 0;
   const isSpeaking = Boolean(!rider.isMuted && telemetry?.speaking);

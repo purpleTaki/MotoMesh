@@ -41,12 +41,16 @@ export default function App() {
         dspSettings={mesh.dspSettings}
         isReconnecting={mesh.connectionState === 'reconnecting'}
         statusNote={mesh.statusNote}
+        audioResyncNonce={mesh.audioResyncNonce}
         onToggleMute={mesh.toggleMute}
         onToggleChimesMuted={mesh.toggleChimesMuted}
         onUpdateDsp={mesh.updateDspSettings}
         onResyncAudio={mesh.resyncLocalAudio}
         onRetryMic={mesh.retryMicrophone}
         onLeaveRide={mesh.leaveRide}
+        onAttachMusicElement={mesh.attachMusicElement}
+        onSetMusicVolume={mesh.setMusicVolume}
+        onSetShareMusicWithLobby={mesh.setShareMusicWithLobby}
       />
     );
   }
